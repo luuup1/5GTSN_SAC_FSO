@@ -210,8 +210,8 @@ def plot_results(rewards, dmaxs, utils, max_ep):
     plt.grid(alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("training_curve_5g.png", dpi=300)
-    print(f"\n[*] 训练曲线已保存为 training_curve_5g.png")
+    plt.savefig("training_curve.png", dpi=300)
+    print(f"\n[*] 训练曲线已保存为 training_curve.png")
     plt.show()
 
 
