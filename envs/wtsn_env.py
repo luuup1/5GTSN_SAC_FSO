@@ -12,7 +12,11 @@ envs/wtsn_env.py — 5G-TSN 多频段调度环境
 """
 import numpy as np
 import math
-from envs.flow_data import BAND_CONFIGS, BAND_KEYS, CONFIG as FLOW_CONFIG
+from envs.flow_data import (
+    BAND_CONFIGS, BAND_KEYS, CONFIG as FLOW_CONFIG,
+    cqi_to_bytes_per_rb, get_prb_group_size,
+    compute_max_throughput_per_hyperperiod,
+)
 
 
 class WTSNEnv5G:
@@ -58,6 +62,21 @@ class WTSNEnv5G:
             p * self.W for p in self.band_prb_groups
         ]
 
+        # 各频段每个PRB组的实际PRB数量
+        self.prbs_per_group = [
+            get_prb_group_size(bk) for bk in self.band_keys
+        ]
+
+        # ---- 吞吐量相关 ----
+        self.theoretical_max_throughput = compute_max_throughput_per_hyperperiod()
+        # 预查每个频段每个CQI对应的每PRB组字节数
+        # cache[band_idx][cqi] = bytes_per_prb_group
+        self.bytes_per_prb_group_cache = {}
+        for bi, bk in enumerate(self.band_keys):
+            pbg = self.prbs_per_group[bi]
+            for cqi in range(1, 16):
+                self.bytes_per_prb_group_cache[(bi, cqi)] = pbg * cqi_to_bytes_per_rb(cqi)
+
         # ---- 状态维度计算 ----
         # flow params: N*4 (period, distance, delay_req, packet_bits)
         # cqi: N*3
@@ -70,20 +89,26 @@ class WTSNEnv5G:
         # 内部状态
         self.current_occupancy = None  # 3D: [band, time_unit, prb_group]
 
-        # 奖励函数参数
-        self.delta = self.config["reward_delta"]
-        self.zeta = self.config["reward_zeta"]
-        self.mu = self.config["reward_mu"]
-        self.util_eta = self.config["reward_util_eta"]
-        self.dist_lambda = self.config["reward_dist_lambda"]
+        # ---- 逐流调度累积状态 ----
+        self._step_throughput_bytes = 0.0  # 当前episode已累积的吞吐量
+        self._step_latency_ok = 0          # 当前episode已满足时延的流数
+        self._step_count = 0               # 当前episode已调度流数
+
+        # 奖励函数参数（三分量加权）
+        self.reward_alpha = self.config["reward_alpha"]  # D_max 权重
+        self.reward_beta = self.config["reward_beta"]    # 吞吐量权重
+        self.reward_gamma = self.config["reward_gamma"]  # 时延权重
 
     # ========================================================
     # 重置
     # ========================================================
     def reset(self):
-        """重置环境，清空所有资源占用"""
+        """重置环境，清空所有资源占用和累积状态"""
         shape = (self.num_bands, self.num_time_units, self.max_prb_groups)
         self.current_occupancy = np.zeros(shape, dtype=np.float32)
+        self._step_throughput_bytes = 0.0
+        self._step_latency_ok = 0
+        self._step_count = 0
         return self._get_state()
 
     # ========================================================
@@ -179,48 +204,184 @@ class WTSNEnv5G:
                 cap = self.band_capacities[f]
                 utilization = total_usage / cap if cap > 0 else 0
                 d_max_raw = max(d_max_raw, utilization)
+        D_max = d_max_raw  # 归一化值 [0~1+]，1.0 对应满容量
 
-        # ---- 奖励函数（对标原版: D_max 越小奖励越高） ----
-        # 原版公式: r = delta * exp(zeta * D_max + mu)
-        # D_max≈0 → 低延迟(最优) → 高奖励
-        # D_max>1 → 超容(无效) → 惩罚
-        reward_base = self.delta * math.exp(self.zeta * d_max_raw + self.mu)
-
-        # 2. 超载惩罚 (D_max > 1.0 时急剧降低)
-        overload_penalty = 0.0
-        if d_max_raw > 1.0:
-            overload_penalty = (d_max_raw - 1.0) * 2.0
-
-        # 3. 距离-频段匹配惩罚
-        dist_penalty = 0.0
-        freq_map = {"n8_900MHz": 0.9, "n1_2_1GHz": 2.1, "n78_3_5GHz": 3.5}
+        # ---- 计算吞吐量 total_bytes (超周期内总传输字节数) ----
+        total_bytes = 0.0
+        latency_satisfied = 0
         for i, flow in enumerate(self.flows):
             band_idx = int(action_matrix[i, 0])
-            dist = flow["terminal_distance"]
-            band_freq = freq_map[self.band_keys[band_idx]]
-            if dist > 0.3 and band_freq > 2.0:
-                dist_penalty += (dist - 0.3) * (band_freq - 2.0) * 0.5
+            offset = int(action_matrix[i, 1])
+            prb_count = int(action_matrix[i, 2])
+            period = flow["T"]
+            delay = flow["delay"][band_idx]
+            delay_req = flow["delay_requirement"]
 
-        reward_dist = -self.dist_lambda * dist_penalty
+            # 该流在超周期内的重复次数
+            period_tu = self._period_to_time_units(period)
+            repetitions = 0
+            tu = offset
+            while tu < self.num_time_units:
+                repetitions += 1
+                tu += period_tu
 
-        # 4. 900MHz 对齐违规惩罚
-        reward_align = -0.05 * alignment_violations
+            # 查 CQI → 每PRB组字节数
+            cqi_val = flow["cqi_per_band"][self.band_keys[band_idx]]
+            bytes_per_group = self.bytes_per_prb_group_cache.get(
+                (band_idx, cqi_val),
+                self.prbs_per_group[band_idx] * 84  # fallback: 最低阶QPSK
+            )
 
-        reward = reward_base - overload_penalty + reward_dist + reward_align
+            # 该流贡献的总字节 = 重复次数 × PRB组数 × 每PRB组字节
+            total_bytes += repetitions * prb_count * bytes_per_group
 
-        D_max = d_max_raw  # 归一化值 [0~1+]，1.0 对应满容量
+            # ---- 时延可靠性检查：delay ≤ delay_requirement ----
+            if delay <= delay_req:
+                latency_satisfied += 1
+
+        # 归一化吞吐量
+        r_throughput = min(total_bytes / self.theoretical_max_throughput, 1.0)
+
+        # 时延可靠性
+        r_latency = latency_satisfied / self.num_flows
+
+        # ---- 三分量奖励 ----
+        # 分量 1: D_max → [0,1]，越大越差
+        r_dmax = max(0.0, 1.0 - D_max)
+
+        reward = (self.reward_alpha * r_dmax +
+                  self.reward_beta * r_throughput +
+                  self.reward_gamma * r_latency)
 
         info = {
             "D_max": D_max,
             "valid": True,
-            "utilization": 0.0,  # 插件用, 后续可用更精确统计替换
-            "distance_penalty": dist_penalty,
-            "alignment_violations": alignment_violations,
-            "reward_base": reward_base,
-            "overload_penalty": overload_penalty,
-            "reward_dist": reward_dist,
+            "throughput_ratio": r_throughput,
+            "throughput_bytes": total_bytes,
+            "latency_reliability": r_latency,
+            "r_dmax": r_dmax,
+            "r_throughput": r_throughput,
+            "r_latency": r_latency,
         }
         return self.current_occupancy.copy(), reward, False, info
+
+    # ========================================================
+    # 逐流调度（v3: 每步调度1个流，构建时序决策）
+    # ========================================================
+    def step_one_flow(self, action_3d, flow_idx):
+        """
+        每步调度一个流，更新占用矩阵并累积指标。
+
+        action_3d: (band_idx, offset, prb_count) — 针对 flow_idx 的调度决策
+        flow_idx: 当前要调度的流索引
+
+        约束检查同 step()，但只检查一个流。
+        奖励设计:
+          - 中间步(flow_idx < N-1): reward=0 (累积状态，最终统一给奖励)
+          - 终止步(flow_idx == N-1): 给出完整三分量奖励
+          - 非法动作: reward=-1, done=True
+
+        返回: (occupancy, reward, done, info)
+        """
+        flow = self.flows[flow_idx]
+        band_idx = int(action_3d[0])
+        offset = int(action_3d[1])
+        prb_count = int(action_3d[2])
+
+        period = flow["T"]
+        delay = flow["delay"][band_idx]
+        delay_req = flow["delay_requirement"]
+
+        # ---- 约束检查 (在拷贝上操作，验证通过才提交) ----
+        occ_test = self.current_occupancy.copy()
+
+        # 1. delay < period
+        if delay >= period:
+            return occ_test, -1.0, True, {"valid": False, "flow_idx": flow_idx}
+
+        # 2. 频段有效性
+        if band_idx < 0 or band_idx >= self.num_bands:
+            return occ_test, -1.0, True, {"valid": False, "flow_idx": flow_idx}
+
+        band_prb_groups = self.band_prb_groups[band_idx]
+
+        # 3. PRB数量边界
+        if prb_count < 1 or prb_count > band_prb_groups:
+            return occ_test, -1.0, True, {"valid": False, "flow_idx": flow_idx}
+
+        # 4. 等时性展开 + 资源检查
+        current_tu = offset
+        while current_tu < self.num_time_units:
+            for g in range(prb_count):
+                occ_test[band_idx, current_tu, g] += delay
+                if occ_test[band_idx, current_tu, g] > self.W:
+                    return occ_test, -1.0, True, {"valid": False, "flow_idx": flow_idx}
+            current_tu += self._period_to_time_units(period)
+
+        # ---- 全部约束通过 → 提交占用 ----
+        self.current_occupancy = occ_test
+        self._step_count += 1
+
+        # ---- 累积该流的贡献 ----
+        # 吞吐量: 该流在超周期内的总传输字节
+        period_tu = self._period_to_time_units(period)
+        repetitions = 0
+        tu = offset
+        while tu < self.num_time_units:
+            repetitions += 1
+            tu += period_tu
+        cqi_val = flow["cqi_per_band"][self.band_keys[band_idx]]
+        bytes_per_group = self.bytes_per_prb_group_cache.get(
+            (band_idx, cqi_val), self.prbs_per_group[band_idx] * 84
+        )
+        flow_bytes = repetitions * prb_count * bytes_per_group
+        self._step_throughput_bytes += flow_bytes
+
+        # 时延: 该流是否满足 delay ≤ delay_requirement
+        if delay <= delay_req:
+            self._step_latency_ok += 1
+
+        # ---- 计算当前累计 D_max ----
+        d_max_sofar = 0.0
+        for f in range(self.num_bands):
+            for t in range(self.num_time_units):
+                total_u = np.sum(self.current_occupancy[f, t, :])
+                cap = self.band_capacities[f]
+                d_max_sofar = max(d_max_sofar, total_u / cap if cap > 0 else 0)
+
+        is_last = (flow_idx == self.num_flows - 1)
+
+        if is_last:
+            # ---- 终止步: 完整三分量奖励 ----
+            r_dmax = max(0.0, 1.0 - d_max_sofar)
+            r_throughput = min(self._step_throughput_bytes / self.theoretical_max_throughput, 1.0)
+            r_latency = self._step_latency_ok / self.num_flows
+            reward = (self.reward_alpha * r_dmax +
+                      self.reward_beta * r_throughput +
+                      self.reward_gamma * r_latency)
+            info = {
+                "valid": True,
+                "D_max": d_max_sofar,
+                "throughput_ratio": r_throughput,
+                "throughput_bytes": self._step_throughput_bytes,
+                "latency_reliability": r_latency,
+                "flow_idx": flow_idx,
+            }
+        else:
+            # ---- 中间步: 小正奖励，鼓励持续合法调度 ----
+            # 基于该流对吞吐量和时延的贡献
+            step_tp_ratio = flow_bytes / self.theoretical_max_throughput
+            step_lat_ok = 1.0 if delay <= delay_req else 0.0
+            reward = 0.05 + 0.05 * (step_tp_ratio * 10) + 0.05 * step_lat_ok
+            info = {
+                "valid": True,
+                "D_max": d_max_sofar,
+                "flow_idx": flow_idx,
+                "throughput_ratio": min(self._step_throughput_bytes / self.theoretical_max_throughput, 1.0),
+                "latency_reliability": self._step_latency_ok / self.num_flows,
+            }
+
+        return self.current_occupancy.copy(), reward, is_last, info
 
     # ========================================================
     # 状态构建

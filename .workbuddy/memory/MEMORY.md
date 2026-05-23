@@ -22,11 +22,29 @@
 
 ## 关键超参数
 
-- gamma = 0.5（论文推荐值），lr = 3e-4，tau = 0.005
+- gamma = 0.95（v3时序决策用高γ），lr = 3e-4，tau = 0.005
 - batch_size = 256，max_episodes = 3000，每步更新 4 次
-- 奖励函数：r = exp(-5 × D_max + 5)，D_max 越小奖励指数增长
+- 奖励函数（2026-05-23重构，第三次调整）：三分量加权
+  - r = 0.1·r_dmax + 0.6·r_throughput + 0.3·r_latency
+  - r_dmax = max(0, 1-D_max)（权重低，D_max由硬约束自动控制）
+  - r_throughput：基于论文Table 1 CQI→bytes映射，归一化到理论最大吞吐量1,733,760 bytes/超周期
+  - r_latency：delay ≤ delay_requirement 的比例
+  - 中间步: r = 0.05 + 0.05·throughput_ratio + 0.05·lat_ok（密集奖励）
+  - 终止步: 完整三分量
+  - 非法动作惩罚：-1.0
 - 状态维度：动态计算（流参数4N + CQI 3N + 占用矩阵288）
-- 动作维度：num_flows × 3（band, time_unit, prb_count）
+- 动作维度：3（逐流调度，每步只输出 band, time_unit, prb_count）
+
+## 训练范式（v3，2026-05-23重大变更）
+
+- **旧**：每 episode = 1步，同时调度所有流 → bandit问题
+- **新**：每 episode = N步，每步调度1个流，占用矩阵逐步填充
+- 中间步 reward=0（累积状态），终止步给完整三分量奖励
+- SAC Agent 构造函数改为 `SAC_FSO_Agent(state_dim, config)`（不再传 num_flows）
+- `select_action()` 支持 `deterministic=True`（推理用）
+- 模型权重保存到 `./models/` 目录
+- **训练更新改为：每步2次更新**（之前每episode 4次，提升5x梯度步数）
+- **延迟模型**：每个频段独立基于自身CQI计算delay，实现距离-频段自适应
 
 ## 实验结果记录
 
